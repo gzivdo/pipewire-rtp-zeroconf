@@ -32,7 +32,7 @@
 
 #include <pipewire/extensions/metadata.h>
 
-#include "avahi-poll.h"
+#include "mdns.h"
 #include "common.h"
 #include "peer-device.h"
 
@@ -75,33 +75,12 @@ struct tunnel {
 	struct spa_list impl_link;       /* into impl::tunnels (flat lookup) */
 	struct peer_card *card;
 
-	char *avahi_name;    /* Avahi service instance name */
-	char *peer_node;     /* TXT node-name */
-	bool  is_sink_mode;  /* TXT mode=sink → output direction */
-
-	/* Cached resolution payload so we can (re)create the rtp module
-	 * later when the profile flips back on. */
-	char *peer_addr;
-	uint16_t peer_port;
-	char *rate;
-	char *channels;
-	char *format;
-	char *codec;
-	char *description;
-	char *transport;
-	char *multicast_ip;
-	char *multicast_ttl;
+	const struct mdns_record *record;
+	bool is_sink_mode;
 
 	struct pw_impl_module *rtp_mod;
 	struct spa_hook rtp_mod_listener;
 
-	/* Auto-reconnect: the rtp child module destroys itself when its
-	 * pw_stream errors out (e.g. graph re-negotiation triggered by a
-	 * Bluetooth headset connect/disconnect — module-rtp-sink.c:215). The
-	 * peer_device profile still shows this direction active, so without a
-	 * reload the playback/capture node silently vanishes from pavucontrol
-	 * until the user toggles the profile. Armed by rtp_mod_destroyed,
-	 * cancelled on deliberate unload / teardown. */
 	struct spa_source *reload_timer;
 
 	/* On-demand input: track the local virtual mic node created by
@@ -127,14 +106,6 @@ struct peer_card {
 	char *description;   /* user-facing label */
 
 	uint32_t available_dirs;   /* OR of PEER_DIR_* the card actually offers */
-	uint32_t loaded_dirs;      /* OR of PEER_DIR_* we've already attached
-				    * a tunnel for; used to dedup duplicate
-				    * service announcements (IPv4+IPv6, multi-
-				    * NIC, bridge etc) before any tunnel /
-				    * peer_device state is created — the
-				    * tunnel-list check fired too late since
-				    * the new tunnel is appended below. */
-
 	struct spa_list tunnels;   /* of struct tunnel via tunnel::link */
 	struct peer_device *device;
 
@@ -145,7 +116,7 @@ struct peer_card {
 	AvahiEntryGroup *req_entry_group;
 	uint16_t req_port;            /* local UDP port advertised in request */
 	char req_service_name[128];
-	int req_collision_count;
+	struct spa_source *req_retry;
 
 	/* Debounce timer for on-demand withdraw: when local virtual mic
 	 * goes idle we wait ~1.5s before pulling the Avahi request so a
@@ -181,9 +152,7 @@ struct impl {
 	uint32_t metadata_id;
 	struct spa_list meta_entries;
 
-	AvahiPoll *avahi_poll;
-	AvahiClient *avahi_client;
-	AvahiServiceBrowser *browser;
+	struct mdns mdns;
 
 	struct pw_loop *loop;            /* main loop (for debounce timers) */
 
@@ -201,24 +170,17 @@ struct impl {
 	uint32_t latency_ms;
 
 	char host_name[256];
-	uint16_t req_next_port;    /* port-pool head for back-channel requests */
 
 	struct spa_list tunnels;  /* flat list, impl_link */
 	struct spa_list cards;    /* of struct peer_card */
 };
 
-static int start_avahi_client(struct impl *impl);
 static void tunnel_free(struct tunnel *t);
 static void tunnel_clear_local_node(struct tunnel *t);
 static void peer_card_free(struct peer_card *c);
-static int load_local_endpoint(struct tunnel *t,
-			       const char *peer_addr, uint16_t peer_port,
-			       const char *rate, const char *channels,
-			       const char *format, const char *codec,
-			       const char *description,
-			       const char *transport,
-			       const char *multicast_ip,
-			       const char *multicast_ttl);
+static int load_local_endpoint(struct tunnel *t);
+static void tunnel_arm_reload(struct tunnel *t);
+static bool tunnel_wanted(struct tunnel *t);
 
 static struct peer_card *find_card(struct impl *impl,
 				   const char *peer_host, const char *card_name)
@@ -318,31 +280,6 @@ static void persist_profile(struct impl *impl,
 
 /* -- helpers ----------------------------------------------------------- */
 
-static struct tunnel *find_tunnel(struct impl *impl, const char *avahi_name)
-{
-	struct tunnel *t;
-	spa_list_for_each(t, &impl->tunnels, impl_link)
-		if (spa_streq(t->avahi_name, avahi_name))
-			return t;
-	return NULL;
-}
-
-/* FNV-1a 32-bit, used to derive a stable RTP SSRC from peer identity so
- * sender restarts don't churn the SSRC and trigger receiver-side drops. */
-static uint32_t fnv1a_32(const char *s1, const char *s2)
-{
-	uint32_t h = 0x811c9dc5u;
-	for (const char *p = s1; p && *p; p++)
-		h = (h ^ (uint8_t)*p) * 0x01000193u;
-	h = (h ^ (uint8_t)'/') * 0x01000193u;
-	for (const char *p = s2; p && *p; p++)
-		h = (h ^ (uint8_t)*p) * 0x01000193u;
-	/* Avoid 0 — some RTP receivers treat 0 as "unset". */
-	if (h == 0)
-		h = 1;
-	return h;
-}
-
 static char *sanitize_for_node_name(const char *s)
 {
 	char *out = strdup(s);
@@ -360,19 +297,10 @@ static char *sanitize_for_node_name(const char *s)
 
 /* -- child module loading --------------------------------------------- */
 
-static void tunnel_cancel_reload(struct tunnel *t)
-{
-	struct impl *impl = t->card ? t->card->impl : NULL;
-	if (t->reload_timer && impl) {
-		pw_loop_destroy_source(impl->loop, t->reload_timer);
-		t->reload_timer = NULL;
-	}
-}
-
 static void unload_local_endpoint(struct tunnel *t)
 {
 	/* A deliberate unload supersedes any pending auto-reconnect. */
-	tunnel_cancel_reload(t);
+	retry_cancel(t->card->impl->loop, &t->reload_timer);
 	/* Drop the local_node listener BEFORE destroying the rtp module —
 	 * pw_impl_module_destroy tears down the stream's impl-node, which
 	 * would fire local_node_destroyed at us anyway, but doing it here
@@ -388,18 +316,11 @@ static void unload_local_endpoint(struct tunnel *t)
 /* Bring the rtp child module into the requested state. */
 static void tunnel_set_loaded(struct tunnel *t, bool loaded)
 {
-	bool have = t->rtp_mod != NULL;
-	if (loaded == have)
-		return;
-	if (loaded) {
-		if (t->peer_addr)
-			load_local_endpoint(t, t->peer_addr, t->peer_port,
-					    t->rate, t->channels, t->format,
-					    t->codec, t->description,
-					    t->transport, t->multicast_ip,
-					    t->multicast_ttl);
-	} else {
+	if (!loaded) {
 		unload_local_endpoint(t);
+	} else if (!t->rtp_mod && !t->reload_timer) {
+		if (load_local_endpoint(t) < 0)
+			tunnel_arm_reload(t);
 	}
 }
 
@@ -456,6 +377,37 @@ static void tunnel_clear_local_node(struct tunnel *t)
 
 /* -- Avahi request-record (Stage 24b unicast back-channel) ---------- */
 
+/* Reuse released ports across peer reboots. Keep the port reserved for
+ * this card while the mic is idle or its profile is off. */
+static uint16_t request_port(struct peer_card *c)
+{
+	if (c->req_port)
+		return c->req_port;
+	for (unsigned port = PWNZ_DEFAULT_PORT_BASE + PWNZ_DEFAULT_PORT_RANGE;
+	     port <= UINT16_MAX; port++) {
+		struct peer_card *other;
+		bool used = false;
+		spa_list_for_each(other, &c->impl->cards, link) {
+			if (other->req_port == port) {
+				used = true;
+				break;
+			}
+		}
+		if (!used)
+			return c->req_port = port;
+	}
+	return 0;
+}
+
+static void card_withdraw_request(struct peer_card *c);
+
+static void request_retry(void *data, uint64_t expirations SPA_UNUSED)
+{
+	struct peer_card *c = data;
+	card_withdraw_request(c);
+	card_update_request(c);
+}
+
 static void req_entry_group_cb(AvahiEntryGroup *g, AvahiEntryGroupState state,
 			       void *userdata)
 {
@@ -470,17 +422,15 @@ static void req_entry_group_cb(AvahiEntryGroup *g, AvahiEntryGroupState state,
 			snprintf(c->req_service_name, sizeof(c->req_service_name),
 				 "%s", alt);
 			avahi_free(alt);
-			if (++c->req_collision_count < 8) {
-				avahi_entry_group_reset(g);
-				/* re-add deferred — caller will republish */
-			}
 		}
+		retry_arm(c->impl->loop, &c->req_retry, request_retry, c);
 		break;
 	}
 	case AVAHI_ENTRY_GROUP_FAILURE:
 		pw_log_error("request entry group failure: %s",
 			     avahi_strerror(avahi_client_errno(
 					     avahi_entry_group_get_client(g))));
+		retry_arm(c->impl->loop, &c->req_retry, request_retry, c);
 		break;
 	default:
 		break;
@@ -491,32 +441,26 @@ static int card_publish_request(struct peer_card *c)
 {
 	struct impl *impl = c->impl;
 
-	if (impl->avahi_client == NULL ||
-	    avahi_client_get_state(impl->avahi_client) != AVAHI_CLIENT_S_RUNNING)
+	if (impl->mdns.client == NULL ||
+	    avahi_client_get_state(impl->mdns.client) != AVAHI_CLIENT_S_RUNNING)
 		return 0;
 
 	if (c->req_entry_group != NULL)
 		return 0;  /* already up */
 
-	if (c->req_port == 0)
-		c->req_port = impl->req_next_port++;
+	if (!c->req_service_name[0]) {
+		/* Long card names often share a prefix. Fit the full identity
+		 * into a DNS label using a stable hash. */
+		uint32_t h = fnv1a_32(c->peer_host, c->card_name);
+		snprintf(c->req_service_name, sizeof(c->req_service_name),
+			 "%.16s: req %.10s %08x", impl->host_name, c->peer_host, h);
+	}
 
-	/* Avahi service names are limited to ~63 bytes, so we can't paste
-	 * the full card_name in. The old "%.20s: req %.20s:%.20s" truncation
-	 * collapsed cards like alsa_card.pci-0000_06_00.6 and ...03_00.0 to
-	 * the same prefix → Avahi returned Local name collision and the
-	 * second card's request was never published. Use an FNV hash of
-	 * (peer_host, card_name) to guarantee uniqueness while still
-	 * keeping a short readable prefix for avahi-browse. */
-	uint32_t h = fnv1a_32(c->peer_host, c->card_name);
-	snprintf(c->req_service_name, sizeof(c->req_service_name),
-		 "%.16s: req %.10s %08x", impl->host_name, c->peer_host, h);
-
-	c->req_entry_group = avahi_entry_group_new(impl->avahi_client,
+	c->req_entry_group = avahi_entry_group_new(impl->mdns.client,
 						   req_entry_group_cb, c);
 	if (c->req_entry_group == NULL) {
 		pw_log_error("avahi_entry_group_new (req): %s",
-			     avahi_strerror(avahi_client_errno(impl->avahi_client)));
+			     avahi_strerror(avahi_client_errno(impl->mdns.client)));
 		return -1;
 	}
 
@@ -556,6 +500,7 @@ static int card_publish_request(struct peer_card *c)
 
 static void card_withdraw_request(struct peer_card *c)
 {
+	retry_cancel(c->impl->loop, &c->req_retry);
 	if (c->req_entry_group) {
 		avahi_entry_group_free(c->req_entry_group);
 		c->req_entry_group = NULL;
@@ -582,12 +527,12 @@ static bool card_needs_request(struct peer_card *c)
 	spa_list_for_each(t, &c->tunnels, link) {
 		if (t->is_sink_mode)
 			continue;
-		bool is_mc = t->transport && spa_streq(t->transport, "multicast");
+		bool is_mc = spa_streq(pw_properties_get(t->record->txt, PWNZ_TXT_TRANSPORT), "multicast");
 		if (is_mc)
 			continue;
+		if (!t->rtp_mod)
+			continue;
 		if (c->impl->source_on_demand) {
-			if (t->rtp_mod == NULL)
-				continue;       /* tunnel not loaded yet */
 			if (!t->local_node_running)
 				continue;       /* nobody recording */
 		}
@@ -622,12 +567,13 @@ static void card_update_request(struct peer_card *c)
 	bool needs = card_needs_request(c);
 	if (needs) {
 		card_cancel_withdraw_timer(c);
-		if (c->req_entry_group == NULL)
-			card_publish_request(c);
+		if (!c->req_entry_group && !c->req_retry && card_publish_request(c) < 0)
+			retry_arm(c->impl->loop, &c->req_retry, request_retry, c);
 		return;
 	}
+	retry_cancel(c->impl->loop, &c->req_retry);
 	if (c->req_entry_group == NULL)
-		return;       /* nothing to withdraw */
+		return;
 	/* Legacy (always-on) path: withdraw immediately when profile flips
 	 * off. On-demand path: debounce ~1.5s so a quick app stop/start does
 	 * not churn the publish-side ALSA open/close. */
@@ -653,7 +599,7 @@ static void card_update_request(struct peer_card *c)
  * directions the user wants on: 0 = Off, OUTPUT = playback only,
  * OUTPUT|INPUT = duplex, etc. Load/unload each tunnel based on its
  * direction matching the mask. */
-static int card_profile_cb(void *user_data, uint32_t active_dirs)
+static int card_profile_cb(void *user_data, uint32_t active_dirs, bool user_change)
 {
 	struct peer_card *c = user_data;
 	struct tunnel *t;
@@ -666,7 +612,10 @@ static int card_profile_cb(void *user_data, uint32_t active_dirs)
 		tunnel_set_loaded(t, (active_dirs & need) != 0);
 	}
 	card_update_request(c);
-	persist_profile(c->impl, c->peer_host, c->card_name, active_dirs);
+	/* A disappearing direction can temporarily clamp a duplex profile.
+	 * Only an explicit profile selection should replace the preference. */
+	if (user_change)
+		persist_profile(c->impl, c->peer_host, c->card_name, active_dirs);
 	return 0;
 }
 
@@ -681,27 +630,28 @@ static uint32_t card_default_dirs(struct peer_card *c)
 	return want;
 }
 
+static uint32_t card_desired_dirs(struct peer_card *c)
+{
+	if (!is_enabled(c->impl, c->peer_host, c->card_name))
+		return 0;
+	int saved = stored_profile(c->impl, c->peer_host, c->card_name);
+	return saved >= 0 ? (uint32_t)saved & c->available_dirs : card_default_dirs(c);
+}
+
 static void card_apply_state(struct peer_card *c)
 {
-	bool en = is_enabled(c->impl, c->peer_host, c->card_name);
-	uint32_t want = en ? card_default_dirs(c) : 0;
+	uint32_t want = card_desired_dirs(c);
 	if (c->device)
 		peer_device_set_active_dirs(c->device, want);
-	else {
-		struct tunnel *t;
-		spa_list_for_each(t, &c->tunnels, link) {
-			uint32_t need = t->is_sink_mode ? PEER_DIR_OUTPUT : PEER_DIR_INPUT;
-			tunnel_set_loaded(t, (want & need) != 0);
-		}
-	}
+	else
+		card_profile_cb(c, want, false);
 }
 
 /* Does the active profile still want this tunnel's direction loaded? */
 static bool tunnel_wanted(struct tunnel *t)
 {
-	if (t->card == NULL || t->card->device == NULL)
-		return false;
-	uint32_t active = peer_device_get_active_dirs(t->card->device);
+	uint32_t active = t->card->device ? peer_device_get_active_dirs(t->card->device)
+					 : card_desired_dirs(t->card);
 	uint32_t need = t->is_sink_mode ? PEER_DIR_OUTPUT : PEER_DIR_INPUT;
 	return (active & need) != 0;
 }
@@ -709,12 +659,12 @@ static bool tunnel_wanted(struct tunnel *t)
 static void tunnel_reload_timer_cb(void *data, uint64_t expirations SPA_UNUSED)
 {
 	struct tunnel *t = data;
-	tunnel_cancel_reload(t);
+	retry_cancel(t->card->impl->loop, &t->reload_timer);
 	/* Re-check: the user may have switched the profile off during the
 	 * backoff window, or BROWSER_REMOVE may have torn the peer down. */
-	if (t->rtp_mod == NULL && t->peer_addr && tunnel_wanted(t)) {
+	if (t->rtp_mod == NULL && tunnel_wanted(t)) {
 		pw_log_info("auto-reconnect: reloading rtp child for '%s'",
-			    t->avahi_name);
+			    t->record->name);
 		tunnel_set_loaded(t, true);
 		if (t->card)
 			card_update_request(t->card);
@@ -723,17 +673,7 @@ static void tunnel_reload_timer_cb(void *data, uint64_t expirations SPA_UNUSED)
 
 static void tunnel_arm_reload(struct tunnel *t)
 {
-	struct impl *impl = t->card ? t->card->impl : NULL;
-	if (impl == NULL || t->reload_timer != NULL)
-		return;
-	t->reload_timer = pw_loop_add_timer(impl->loop, tunnel_reload_timer_cb, t);
-	if (t->reload_timer == NULL)
-		return;
-	/* Fixed 2s backoff — long enough to ride out a graph re-negotiation
-	 * (BT profile switch) without hammering reload on a persistently
-	 * failing peer. A truly gone peer is cleaned up by BROWSER_REMOVE. */
-	struct timespec v = { .tv_sec = 2, .tv_nsec = 0 };
-	pw_loop_update_timer(impl->loop, t->reload_timer, &v, NULL, false);
+	retry_arm(t->card->impl->loop, &t->reload_timer, tunnel_reload_timer_cb, t);
 }
 
 static void rtp_mod_destroyed(void *data)
@@ -741,13 +681,15 @@ static void rtp_mod_destroyed(void *data)
 	struct tunnel *t = data;
 	spa_hook_remove(&t->rtp_mod_listener);
 	t->rtp_mod = NULL;
+	tunnel_clear_local_node(t);
+	card_update_request(t->card);
 	/* We only reach here on an UNEXPECTED death — the deliberate unload
 	 * path (unload_local_endpoint) removes this listener first. If the
 	 * profile still wants this direction, schedule an auto-reconnect so
 	 * the node doesn't silently disappear from pavucontrol. */
 	if (tunnel_wanted(t)) {
 		pw_log_info("rtp child for '%s' died unexpectedly — "
-			    "auto-reconnect armed (2s)", t->avahi_name);
+			    "auto-reconnect armed (2s)", t->record->name);
 		tunnel_arm_reload(t);
 	}
 }
@@ -757,24 +699,30 @@ static const struct pw_impl_module_events rtp_mod_events = {
 	.destroy = rtp_mod_destroyed,
 };
 
-static int load_local_endpoint(struct tunnel *t,
-			       const char *peer_addr, uint16_t peer_port,
-			       const char *rate, const char *channels,
-			       const char *format, const char *codec,
-			       const char *description,
-			       const char *transport,
-			       const char *multicast_ip,
-			       const char *multicast_ttl)
+static int load_local_endpoint(struct tunnel *t)
 {
+	const struct mdns_record *r = t->record;
+	const struct pw_properties *txt = r->txt;
+	const char *peer_node = pw_properties_get(txt, PWNZ_TXT_NODE_NAME);
+	const char *rate = pw_properties_get(txt, PWNZ_TXT_RATE) ?: "48000";
+	const char *channels = pw_properties_get(txt, PWNZ_TXT_CHANNELS) ?: "2";
+	const char *format = pw_properties_get(txt, PWNZ_TXT_FORMAT) ?: PWNZ_DEFAULT_FORMAT;
+	const char *codec = pw_properties_get(txt, PWNZ_TXT_CODEC) ?: PWNZ_DEFAULT_CODEC;
+	const char *description = pw_properties_get(txt, PWNZ_TXT_DESCRIPTION) ?: peer_node;
+	const char *transport = pw_properties_get(txt, PWNZ_TXT_TRANSPORT);
+	const char *multicast_ip = pw_properties_get(txt, PWNZ_TXT_MCAST_IP);
+	const char *multicast_ttl = pw_properties_get(txt, PWNZ_TXT_MCAST_TTL);
 	FILE *f;
 	char *args;
 	size_t size;
 	const char *child_mod;
 	bool is_multicast = transport && spa_streq(transport, "multicast")
 				&& multicast_ip != NULL;
-	const char *net_addr = is_multicast ? multicast_ip : peer_addr;
+	const char *net_addr = is_multicast ? multicast_ip : r->address;
+	if (!t->is_sink_mode && !is_multicast && !request_port(t->card))
+		return -ENOSPC;
 	char *peer_host_safe = sanitize_for_node_name(t->card->peer_host);
-	char *peer_node_safe = sanitize_for_node_name(t->peer_node);
+	char *peer_node_safe = sanitize_for_node_name(peer_node);
 
 	if ((f = open_memstream(&args, &size)) == NULL) {
 		free(peer_host_safe);
@@ -782,7 +730,7 @@ static int load_local_endpoint(struct tunnel *t,
 		return -errno;
 	}
 
-	uint32_t ssrc = fnv1a_32(t->card->peer_host, t->peer_node);
+	uint32_t ssrc = fnv1a_32(t->card->peer_host, peer_node);
 
 	char pbuf[PTIME_BUF_LEN];
 	spa_dtoa(pbuf, sizeof(pbuf), t->card->impl->ptime_ms);
@@ -791,7 +739,7 @@ static int load_local_endpoint(struct tunnel *t,
 		child_mod = "libpipewire-module-rtp-sink";
 		fprintf(f, "{ ");
 		fprintf(f, "destination.ip = \"%s\" ", net_addr);
-		fprintf(f, "destination.port = %u ", peer_port);
+		fprintf(f, "destination.port = %u ", r->port);
 		fprintf(f, "sess.latency.msec = %u ", t->card->impl->latency_ms);
 		if (is_multicast && multicast_ttl)
 			fprintf(f, "net.ttl = %s ", multicast_ttl);
@@ -836,8 +784,12 @@ static int load_local_endpoint(struct tunnel *t,
 			     peer_host_safe, peer_node_safe) < 0)
 			t->local_node_name = NULL;
 		fprintf(f, "{ ");
-		fprintf(f, "source.ip = \"%s\" ", net_addr);
-		fprintf(f, "source.port = %u ", peer_port);
+		/* Bind the port we advertise in our request, not the remote
+		 * card's placeholder port. PW 1.0 binds source.ip locally. */
+
+		fprintf(f, "source.ip = \"%s\" ", is_multicast ? net_addr :
+			(strchr(net_addr, ':') ? "::" : "0.0.0.0"));
+		fprintf(f, "source.port = %u ", is_multicast ? r->port : t->card->req_port);
 		fprintf(f, "sess.latency.msec = %u ", t->card->impl->latency_ms);
 		fprintf(f, "sess.media = \"%s\" ",
 			spa_streq(codec, "opus") ? "opus" : "audio");
@@ -854,7 +806,6 @@ static int load_local_endpoint(struct tunnel *t,
 		fprintf(f, "node.virtual = true ");
 		fprintf(f, "stream.may-pause = true ");
 		fprintf(f, "rtp.ptime = %s ", pbuf);
-		fprintf(f, "rtp.receiver-ssrc = %u ", ssrc);
 		fprintf(f, "} }");
 	}
 	fclose(f);
@@ -869,149 +820,80 @@ static int load_local_endpoint(struct tunnel *t,
 
 	if (t->rtp_mod == NULL) {
 		pw_log_error("failed to load %s: %m", child_mod);
-		return -errno;
+		return -EIO;
 	}
 	pw_impl_module_add_listener(t->rtp_mod, &t->rtp_mod_listener,
 				    &rtp_mod_events, t);
 	return 0;
 }
 
-/* -- Avahi resolver --------------------------------------------------- */
+/* -- Resolved card directions ----------------------------------------- */
 
-struct txt_kv {
-	char *node_name, *card_name, *peer_host, *description, *mode;
-	char *rate, *channels, *format, *codec;
-	char *transport, *mcast_ip, *mcast_ttl;
-};
-
-static void txt_kv_free(struct txt_kv *kv)
+static bool same_direction(const struct mdns_record *a, const struct mdns_record *b)
 {
-	avahi_free(kv->node_name);
-	avahi_free(kv->card_name);
-	avahi_free(kv->peer_host);
-	avahi_free(kv->description);
-	avahi_free(kv->mode);
-	avahi_free(kv->rate);
-	avahi_free(kv->channels);
-	avahi_free(kv->format);
-	avahi_free(kv->codec);
-	avahi_free(kv->transport);
-	avahi_free(kv->mcast_ip);
-	avahi_free(kv->mcast_ttl);
+	return spa_streq(pw_properties_get(a->txt, PWNZ_TXT_HOST), pw_properties_get(b->txt, PWNZ_TXT_HOST)) &&
+	       spa_streq(pw_properties_get(a->txt, PWNZ_TXT_CARD_NAME), pw_properties_get(b->txt, PWNZ_TXT_CARD_NAME)) &&
+	       spa_streq(pw_properties_get(a->txt, PWNZ_TXT_MODE), pw_properties_get(b->txt, PWNZ_TXT_MODE));
 }
 
-static void resolver_cb(AvahiServiceResolver *r,
-			AvahiIfIndex interface SPA_UNUSED,
-			AvahiProtocol protocol SPA_UNUSED,
-			AvahiResolverEvent event,
-			const char *name,
-			const char *type SPA_UNUSED,
-			const char *domain SPA_UNUSED,
-			const char *host_name,
-			const AvahiAddress *a,
-			uint16_t port,
-			AvahiStringList *txt,
-			AvahiLookupResultFlags flags SPA_UNUSED,
-			void *userdata)
+static void direction_changed(void *data, const struct mdns_record *old,
+			      const struct mdns_record *current)
 {
-	struct impl *impl = userdata;
-	struct tunnel *t = NULL;
-	AvahiStringList *l;
-	struct txt_kv kv = {0};
-	char addr_buf[AVAHI_ADDRESS_STR_MAX];
-
-	if (event != AVAHI_RESOLVER_FOUND) {
-		pw_log_warn("resolve '%s' failed: %s", name,
-			    avahi_strerror(avahi_client_errno(impl->avahi_client)));
-		goto done;
-	}
-
-	for (l = txt; l; l = l->next) {
-		char *key = NULL, *value = NULL;
-		if (avahi_string_list_get_pair(l, &key, &value, NULL) != 0) {
-			avahi_free(key);
-			avahi_free(value);
-			break;
-		}
-		char **slot = NULL;
-		if      (spa_streq(key, PWNZ_TXT_NODE_NAME))    slot = &kv.node_name;
-		else if (spa_streq(key, PWNZ_TXT_CARD_NAME))    slot = &kv.card_name;
-		else if (spa_streq(key, PWNZ_TXT_HOST))         slot = &kv.peer_host;
-		else if (spa_streq(key, PWNZ_TXT_DESCRIPTION))  slot = &kv.description;
-		else if (spa_streq(key, PWNZ_TXT_MODE))         slot = &kv.mode;
-		else if (spa_streq(key, PWNZ_TXT_RATE))         slot = &kv.rate;
-		else if (spa_streq(key, PWNZ_TXT_CHANNELS))     slot = &kv.channels;
-		else if (spa_streq(key, PWNZ_TXT_FORMAT))       slot = &kv.format;
-		else if (spa_streq(key, PWNZ_TXT_CODEC))        slot = &kv.codec;
-		else if (spa_streq(key, PWNZ_TXT_TRANSPORT))    slot = &kv.transport;
-		else if (spa_streq(key, PWNZ_TXT_MCAST_IP))     slot = &kv.mcast_ip;
-		else if (spa_streq(key, PWNZ_TXT_MCAST_TTL))    slot = &kv.mcast_ttl;
-
-		if (slot && *slot == NULL) {
-			*slot = value;
-			value = NULL;
-		}
-		avahi_free(key);
-		avahi_free(value);
-	}
-
-	if (kv.node_name == NULL || kv.mode == NULL) {
-		pw_log_warn("service '%s' missing required TXT records", name);
-		goto done;
-	}
-
-	bool is_sink_mode = spa_streq(kv.mode, "sink");
-	if (is_sink_mode && !impl->discover_sink)
-		goto done;
-	if (!is_sink_mode && !impl->discover_source)
-		goto done;
-
-	t = find_tunnel(impl, name);
-	if (t != NULL && t->rtp_mod != NULL) {
-		pw_log_debug("'%s' already tracked", name);
-		goto done;
-	}
-
-	const char *peer_host = kv.peer_host ? kv.peer_host : host_name;
-	const char *peer_card_name = kv.card_name ? kv.card_name : kv.node_name;
-	uint32_t new_dir = is_sink_mode ? PEER_DIR_OUTPUT : PEER_DIR_INPUT;
-
-	/* Dedup by (peer_host, card_name, direction): same service announced
-	 * on multiple local interfaces or both IPv4 and IPv6 hits
-	 * resolver_cb several times with different avahi service names but
-	 * identical TXT identity. We use card->loaded_dirs (set BEFORE any
-	 * tunnel/peer_device creation, so it's visible to the second event
-	 * even if the first hasn't finished load_local_endpoint yet). */
-	{
-		struct peer_card *dup_card = find_card(impl, peer_host,
-						       peer_card_name);
-		if (dup_card != NULL && (dup_card->loaded_dirs & new_dir)) {
-			pw_log_info("dup service '%s' for %s/%s dir=%s — ignoring",
-				    name, peer_host, peer_card_name,
-				    is_sink_mode ? "sink" : "source");
-			goto done;
+	struct impl *impl = data;
+	struct tunnel *t;
+	if (old) {
+		spa_list_for_each(t, &impl->tunnels, impl_link) {
+			if (t->record != old)
+				continue;
+			if (!current || !pw_properties_get(current->txt, PWNZ_TXT_NODE_NAME)) {
+				tunnel_free(t);
+				return;
+			}
+			pw_log_info("updating '%s' %s:%u -> %s:%u", current->name,
+				    old->address, old->port, current->address, current->port);
+			unload_local_endpoint(t);
+			t->record = current;
+			tunnel_set_loaded(t, tunnel_wanted(t));
+			card_update_request(t->card);
+			return;
 		}
 	}
+	if (!current)
+		return;
 
-	/* Find or create the per-card aggregation. */
+	const struct pw_properties *txt = current->txt;
+	const char *mode = pw_properties_get(txt, PWNZ_TXT_MODE);
+	const char *peer_host = pw_properties_get(txt, PWNZ_TXT_HOST);
+	const char *peer_card_name = pw_properties_get(txt, PWNZ_TXT_CARD_NAME);
+	bool is_sink_mode = spa_streq(mode, "sink");
+	if (!peer_host || !peer_card_name || !pw_properties_get(txt, PWNZ_TXT_NODE_NAME) ||
+	    !(is_sink_mode ? impl->discover_sink : spa_streq(mode, "source") && impl->discover_source))
+		return;
+
 	struct peer_card *card = find_card(impl, peer_host, peer_card_name);
 	bool card_is_new = (card == NULL);
+	t = calloc(1, sizeof(*t));
+	if (!t)
+		return;
 	if (card_is_new) {
 		card = calloc(1, sizeof(*card));
-		if (card == NULL)
-			goto done;
+		if (!card) {
+			free(t);
+			return;
+		}
 		card->impl = impl;
 		card->peer_host = strdup(peer_host);
 		card->card_name = strdup(peer_card_name);
-		card->description = strdup(kv.description ? kv.description :
-					   peer_card_name);
+		card->description = strdup(pw_properties_get(txt, PWNZ_TXT_DESCRIPTION) ?: peer_card_name);
 		spa_list_init(&card->tunnels);
 		spa_list_append(&impl->cards, &card->link);
 	}
-
-	uint32_t new_avail = card->available_dirs | new_dir;
-	bool avail_changed = (new_avail != card->available_dirs);
-	card->available_dirs = new_avail;
+	t->card = card;
+	t->record = current;
+	t->is_sink_mode = is_sink_mode;
+	spa_list_append(&impl->tunnels, &t->impl_link);
+	spa_list_append(&card->tunnels, &t->link);
+	card->available_dirs |= is_sink_mode ? PEER_DIR_OUTPUT : PEER_DIR_INPUT;
 
 	if (card_is_new) {
 		char node_name[256];
@@ -1027,214 +909,47 @@ static void resolver_cb(AvahiServiceResolver *r,
 		snprintf(description, sizeof(description), "Network: %s: %s",
 			 card->peer_host, card->description);
 
-		uint32_t initial_dirs;
-		int saved = stored_profile(impl, card->peer_host, card->card_name);
-		if (saved >= 0) {
-			initial_dirs = (uint32_t) saved & card->available_dirs;
-		} else {
-			initial_dirs = is_enabled(impl, card->peer_host,
-						  card->card_name)
-				       ? card_default_dirs(card) : 0;
-		}
 		struct peer_device_info pdi = {
 			.node_name        = node_name,
 			.node_description = description,
 			.peer_host        = card->peer_host,
 			.available_dirs   = card->available_dirs,
-			.default_dirs     = initial_dirs,
+			.default_dirs     = card_desired_dirs(card),
 		};
 		card->device = peer_device_new(impl->context, &pdi,
 					       card_profile_cb, card);
 		if (card->device == NULL)
 			pw_log_warn("peer_device_new failed for card '%s/%s': %m",
 				    card->peer_host, card->card_name);
-	} else if (avail_changed && card->device) {
-		/* second direction service appeared — refresh profile list AND
-		 * re-apply the desired profile so a peer_card whose Input
-		 * arrived after its Output (or vice versa) grows active_dirs
-		 * to include the now-available second direction. Without
-		 * this, the initial default — computed when only one
-		 * direction was visible — stays in place forever. */
+	} else if (card->device) {
 		peer_device_set_available_dirs(card->device, card->available_dirs);
-
-		int saved = stored_profile(impl, card->peer_host, card->card_name);
-		uint32_t desired;
-		if (saved >= 0) {
-			desired = (uint32_t) saved & card->available_dirs;
-		} else {
-			desired = is_enabled(impl, card->peer_host, card->card_name)
-				  ? card_default_dirs(card) : 0;
-		}
-		peer_device_set_active_dirs(card->device, desired);
+		card_apply_state(card);
 	}
-
-	if (t == NULL) {
-		t = calloc(1, sizeof(*t));
-		if (t == NULL)
-			goto done;
-		t->card = card;
-		t->avahi_name = strdup(name);
-		spa_list_append(&impl->tunnels, &t->impl_link);
-		spa_list_append(&card->tunnels, &t->link);
-	}
-	t->is_sink_mode = is_sink_mode;
-	card->loaded_dirs |= new_dir;
-	free(t->peer_node);
-	t->peer_node = strdup(kv.node_name);
-
-	avahi_address_snprint(addr_buf, sizeof(addr_buf), a);
-
-	/* Cache resolution payload so the metadata-toggle path can re-load
-	 * later. Old values freed first. */
-	#define REPLACE_OPT(field, src) do { free(t->field); t->field = (src) ? strdup(src) : NULL; } while (0)
-	#define REPLACE(field, src)     do { free(t->field); t->field = strdup(src); } while (0)
-	REPLACE(peer_addr,    addr_buf);
-	REPLACE(rate,         kv.rate     ? kv.rate     : "48000");
-	REPLACE(channels,     kv.channels ? kv.channels : "2");
-	REPLACE(format,       kv.format   ? kv.format   : PWNZ_DEFAULT_FORMAT);
-	REPLACE(codec,        kv.codec    ? kv.codec    : PWNZ_DEFAULT_CODEC);
-	REPLACE(description,  kv.description ? kv.description : kv.node_name);
-	REPLACE_OPT(transport,    kv.transport);
-	REPLACE_OPT(multicast_ip, kv.mcast_ip);
-	REPLACE_OPT(multicast_ttl, kv.mcast_ttl);
-	#undef REPLACE
-	#undef REPLACE_OPT
-	t->peer_port = port;
-
-	/* Apply current desired state for this direction. Profile-on +
-	 * direction in active_dirs ⇒ load, else don't. */
-	if (card->device) {
-		uint32_t active = peer_device_get_active_dirs(card->device);
-		tunnel_set_loaded(t, (active & new_dir) != 0);
-	} else if (is_enabled(impl, card->peer_host, card->card_name)) {
-		tunnel_set_loaded(t, true);
-	}
-
-	/* Publish/withdraw the unicast back-channel request based on
-	 * whether the active profile asks for the peer's mic. */
+	tunnel_set_loaded(t, tunnel_wanted(t));
 	card_update_request(card);
-
-done:
-	txt_kv_free(&kv);
-	avahi_service_resolver_free(r);
-}
-
-/* -- Avahi browser ---------------------------------------------------- */
-
-static void browser_cb(AvahiServiceBrowser *b SPA_UNUSED,
-		       AvahiIfIndex interface, AvahiProtocol protocol,
-		       AvahiBrowserEvent event,
-		       const char *name, const char *type, const char *domain,
-		       AvahiLookupResultFlags flags,
-		       void *userdata)
-{
-	struct impl *impl = userdata;
-
-	if ((flags & AVAHI_LOOKUP_RESULT_LOCAL) && !impl->discover_local)
-		return;
-
-	switch (event) {
-	case AVAHI_BROWSER_NEW:
-		pw_log_info("BROWSER_NEW '%s'", name);
-		if (find_tunnel(impl, name) != NULL) {
-			pw_log_debug("duplicate, skipping");
-			return;
-		}
-		if (avahi_service_resolver_new(impl->avahi_client,
-					       interface, protocol,
-					       name, type, domain,
-					       impl->discover_protocol, 0,
-					       resolver_cb, impl) == NULL) {
-			pw_log_error("avahi_service_resolver_new: %s",
-				     avahi_strerror(avahi_client_errno(impl->avahi_client)));
-		}
-		break;
-	case AVAHI_BROWSER_REMOVE: {
-		pw_log_info("BROWSER_REMOVE '%s'", name);
-		struct tunnel *t = find_tunnel(impl, name);
-		if (t)
-			tunnel_free(t);
-		break;
-	}
-	case AVAHI_BROWSER_FAILURE:
-		pw_log_error("Avahi browser failure: %s",
-			     avahi_strerror(avahi_client_errno(impl->avahi_client)));
-		break;
-	default:
-		break;
-	}
 }
 
 static void tunnel_free(struct tunnel *t)
 {
 	struct peer_card *card = t->card;
-	if (card != NULL) {
-		uint32_t bit = t->is_sink_mode ? PEER_DIR_OUTPUT : PEER_DIR_INPUT;
-		card->loaded_dirs &= ~bit;
-	}
-	spa_list_remove(&t->link);        /* off peer_card::tunnels */
-	spa_list_remove(&t->impl_link);   /* off impl::tunnels */
+	card->available_dirs &= ~(t->is_sink_mode ? PEER_DIR_OUTPUT : PEER_DIR_INPUT);
+	spa_list_remove(&t->link);
+	spa_list_remove(&t->impl_link);
 	unload_local_endpoint(t);
-	free(t->avahi_name);
-	free(t->peer_node);
-	free(t->peer_addr);
-	free(t->rate);
-	free(t->channels);
-	free(t->format);
-	free(t->codec);
-	free(t->description);
-	free(t->transport);
-	free(t->multicast_ip);
-	free(t->multicast_ttl);
 	free(t);
-
-	if (card == NULL)
-		return;
 	if (spa_list_is_empty(&card->tunnels)) {
 		peer_card_free(card);
 	} else {
-		/* Recompute available_dirs from whatever remains. */
-		uint32_t avail = 0;
-		struct tunnel *r;
-		spa_list_for_each(r, &card->tunnels, link)
-			avail |= r->is_sink_mode ? PEER_DIR_OUTPUT : PEER_DIR_INPUT;
-		if (avail != card->available_dirs) {
-			card->available_dirs = avail;
-			if (card->device)
-				peer_device_set_available_dirs(card->device, avail);
-		}
+		peer_device_set_available_dirs(card->device, card->available_dirs);
+		card_update_request(card);
 	}
 }
 
 static void peer_card_free(struct peer_card *c)
 {
-	if (c == NULL)
-		return;
 	card_cancel_withdraw_timer(c);
 	card_withdraw_request(c);
-	struct tunnel *t;
-	spa_list_consume(t, &c->tunnels, link) {
-		/* Cancel any armed reload BEFORE detaching the card — the
-		 * cancel helper reaches the loop via t->card->impl. */
-		tunnel_cancel_reload(t);
-		t->card = NULL;          /* prevent recursion via tunnel_free */
-		spa_list_remove(&t->impl_link);
-		unload_local_endpoint(t);
-		free(t->avahi_name);
-		free(t->peer_node);
-		free(t->peer_addr);
-		free(t->rate);
-		free(t->channels);
-		free(t->format);
-		free(t->codec);
-		free(t->description);
-		free(t->transport);
-		free(t->multicast_ip);
-		free(t->multicast_ttl);
-		free(t);
-	}
-	if (c->device)
-		peer_device_destroy(c->device);
+	peer_device_destroy(c->device);
 	spa_list_remove(&c->link);
 	free(c->peer_host);
 	free(c->card_name);
@@ -1242,61 +957,23 @@ static void peer_card_free(struct peer_card *c)
 	free(c);
 }
 
-/* -- Avahi client state ----------------------------------------------- */
-
-static int make_browser(struct impl *impl)
+static void avahi_running(void *data, bool running)
 {
-	impl->browser = avahi_service_browser_new(impl->avahi_client,
-						  AVAHI_IF_UNSPEC,
-						  impl->discover_protocol,
-						  PWNZ_SERVICE_TYPE, NULL, 0,
-						  browser_cb, impl);
-	if (impl->browser == NULL) {
-		pw_log_error("avahi_service_browser_new: %s",
-			     avahi_strerror(avahi_client_errno(impl->avahi_client)));
-		return -EIO;
-	}
-	return 0;
-}
-
-static void avahi_client_cb(AvahiClient *c, AvahiClientState state, void *userdata)
-{
-	struct impl *impl = userdata;
-
-	impl->avahi_client = c;
-
-	switch (state) {
-	case AVAHI_CLIENT_S_RUNNING:
-	case AVAHI_CLIENT_S_REGISTERING:
-	case AVAHI_CLIENT_S_COLLISION:
-		if (impl->browser == NULL)
-			make_browser(impl);
-		break;
-	case AVAHI_CLIENT_FAILURE:
-		if (avahi_client_errno(c) == AVAHI_ERR_DISCONNECTED)
-			start_avahi_client(impl);
-		SPA_FALLTHROUGH;
-	case AVAHI_CLIENT_CONNECTING:
-		if (impl->browser) {
-			avahi_service_browser_free(impl->browser);
-			impl->browser = NULL;
-		}
-		break;
+	struct impl *impl = data;
+	struct peer_card *c;
+	spa_list_for_each(c, &impl->cards, link) {
+		if (running)
+			card_update_request(c);
+		else
+			card_withdraw_request(c);
 	}
 }
 
-static int start_avahi_client(struct impl *impl)
-{
-	int err;
-	impl->avahi_client = avahi_client_new(impl->avahi_poll,
-					      AVAHI_CLIENT_NO_FAIL,
-					      avahi_client_cb, impl, &err);
-	if (impl->avahi_client == NULL) {
-		pw_log_error("avahi_client_new: %s", avahi_strerror(err));
-		return -EIO;
-	}
-	return 0;
-}
+static const struct mdns_events mdns_events = {
+	.same = same_direction,
+	.changed = direction_changed,
+	.running = avahi_running,
+};
 
 /* -- metadata events -------------------------------------------------- */
 
@@ -1387,16 +1064,8 @@ static int meta_property(void *data, uint32_t subject,
 	const char *peer_host = kt;
 	const char *card_name = dot + 1;
 	struct peer_card *c = find_card(impl, peer_host, card_name);
-	if (c != NULL) {
-		if (is_profile_key && c->device) {
-			int dirs = stored_profile(impl, peer_host, card_name);
-			if (dirs >= 0)
-				peer_device_set_active_dirs(c->device,
-							    (uint32_t) dirs);
-		} else {
-			card_apply_state(c);
-		}
-	}
+	if (c)
+		card_apply_state(c);
 
 	free(kt);
 	return 0;
@@ -1534,11 +1203,9 @@ static const struct pw_proxy_events core_proxy_events = {
 
 static void impl_free(struct impl *impl)
 {
-	struct peer_card *c;
 	struct meta_entry *e;
 
-	spa_list_consume(c, &impl->cards, link)
-		peer_card_free(c);
+	mdns_stop(&impl->mdns);
 	spa_list_consume(e, &impl->meta_entries, link)
 		meta_entry_free(e);
 
@@ -1556,13 +1223,6 @@ static void impl_free(struct impl *impl)
 		spa_hook_remove(&impl->core_proxy_listener);
 		pw_core_disconnect(impl->core);
 	}
-
-	if (impl->browser)
-		avahi_service_browser_free(impl->browser);
-	if (impl->avahi_client)
-		avahi_client_free(impl->avahi_client);
-	if (impl->avahi_poll)
-		pw_avahi_poll_free(impl->avahi_poll);
 
 	pw_properties_free(impl->props);
 	free(impl);
@@ -1600,14 +1260,14 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	props = pw_properties_new_string(args);
 	if (props == NULL) {
 		res = -errno;
-		goto error;
+		free(impl);
+		return res;
 	}
 
 	impl->module = module;
 	impl->context = context;
 	impl->props = props;
 	impl->metadata_id = SPA_ID_INVALID;
-	impl->req_next_port = PWNZ_DEFAULT_PORT_BASE + PWNZ_DEFAULT_PORT_RANGE;
 	impl->loop = pw_context_get_main_loop(context);
 	spa_list_init(&impl->tunnels);
 	spa_list_init(&impl->cards);
@@ -1669,18 +1329,15 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 		pw_log_warn("pw_context_connect failed: %m — metadata toggles disabled");
 	}
 
-	impl->avahi_poll = pw_avahi_poll_new(context);
-	if (impl->avahi_poll == NULL) {
-		res = -ENOMEM;
-		goto error;
-	}
-
-	if ((res = start_avahi_client(impl)) < 0)
+	res = mdns_start(&impl->mdns, impl->loop, PWNZ_SERVICE_TYPE,
+			 impl->discover_protocol, impl->discover_local, &mdns_events, impl);
+	if (res < 0)
 		goto error;
 
 	return 0;
 
 error:
+	spa_hook_remove(&impl->module_listener);
 	impl_free(impl);
 	return res;
 }

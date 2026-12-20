@@ -1,3 +1,13 @@
+pipewire-rtp-zeroconf (0.1.7-1) unstable; urgency=medium
+
+  * Track Avahi service updates, reconnect clients and browsers, and
+    recover RTP children on both sides after failures.
+  * Preserve profile preferences when a direction disappears. Match
+    unicast microphone listeners to the advertised request port.
+  * Fix Avahi timer deadlines and device teardown during PipeWire shutdown.
+
+ -- pipewire-rtp-zeroconf <maintainer@example.invalid>  Thu, 17 Dec 2026 18:30:00 +0000
+
 pipewire-rtp-zeroconf (0.1.6-1) unstable; urgency=medium
 
   * discover: input on demand (Stage 25). The back-channel Avahi request

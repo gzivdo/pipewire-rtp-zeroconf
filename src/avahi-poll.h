@@ -6,6 +6,6 @@
 
 #include <pipewire/context.h>
 
-AvahiPoll* pw_avahi_poll_new(struct pw_context *context);
+AvahiPoll* pw_avahi_poll_new(struct pw_loop *loop);
 
 void pw_avahi_poll_free(AvahiPoll *p);

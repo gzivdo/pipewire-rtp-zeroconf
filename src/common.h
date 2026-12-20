@@ -70,4 +70,20 @@
 #define PWNZ_DEFAULT_PTIME_MS    5.0
 #define PWNZ_DEFAULT_LATENCY_MS  200u
 
+/* FNV-1a 32-bit, used to derive a stable RTP SSRC from peer identity so
+ * sender restarts don't churn the SSRC and trigger receiver-side drops. */
+static inline uint32_t fnv1a_32(const char *s1, const char *s2)
+{
+	uint32_t h = 0x811c9dc5u;
+	for (const char *p = s1; p && *p; p++)
+		h = (h ^ (uint8_t)*p) * 0x01000193u;
+	h = (h ^ (uint8_t)'/') * 0x01000193u;
+	for (const char *p = s2; p && *p; p++)
+		h = (h ^ (uint8_t)*p) * 0x01000193u;
+	/* Avoid 0 — some RTP receivers treat 0 as "unset". */
+	if (h == 0)
+		h = 1;
+	return h;
+}
+
 #endif /* PWNZ_COMMON_H */

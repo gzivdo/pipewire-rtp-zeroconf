@@ -9,6 +9,7 @@
  */
 
 #include <pipewire/pipewire.h>
+#include <avahi-common/timeval.h>
 
 #include "avahi-poll.h"
 
@@ -108,6 +109,19 @@ static void timeout_callback(void *data, uint64_t expirations)
 	t->callback(t, t->userdata);
 }
 
+static void timeout_update(AvahiTimeout *t, const struct timeval *tv)
+{
+	/* Avahi supplies an absolute wall-clock time. PipeWire timers use
+	 * CLOCK_MONOTONIC, so arm a relative delay. Zero disarms timerfd. */
+	struct timespec delay;
+	if (tv) {
+		AvahiUsec us = -avahi_age(tv);
+		delay.tv_sec = us > 0 ? us / 1000000 : 0;
+		delay.tv_nsec = us > 0 ? (us % 1000000) * 1000 : 1;
+	}
+	pw_loop_update_timer(t->impl->loop, t->source, tv ? &delay : NULL, NULL, false);
+}
+
 static AvahiTimeout *timeout_new(const AvahiPoll *api, const struct timeval *tv,
 				 AvahiTimeoutCallback callback, void *userdata)
 {
@@ -124,29 +138,9 @@ static AvahiTimeout *timeout_new(const AvahiPoll *api, const struct timeval *tv,
 		return NULL;
 	}
 
-	if (tv != NULL) {
-		struct timespec value = {
-			.tv_sec  = tv->tv_sec,
-			.tv_nsec = (long) tv->tv_usec * 1000L,
-		};
-		if (value.tv_sec == 0 && value.tv_nsec == 0)
-			value.tv_nsec = 1;
-		pw_loop_update_timer(impl->loop, t->source, &value, NULL, true);
-	}
+	if (tv)
+		timeout_update(t, tv);
 	return t;
-}
-
-static void timeout_update(AvahiTimeout *t, const struct timeval *tv)
-{
-	struct timespec value, *v = NULL;
-	if (tv != NULL) {
-		value.tv_sec  = tv->tv_sec;
-		value.tv_nsec = (long) tv->tv_usec * 1000L;
-		if (value.tv_sec == 0 && value.tv_nsec == 0)
-			value.tv_nsec = 1;
-		v = &value;
-	}
-	pw_loop_update_timer(t->impl->loop, t->source, v, NULL, true);
 }
 
 static void timeout_free(AvahiTimeout *t)
@@ -165,12 +159,12 @@ static const AvahiPoll avahi_poll_api = {
 	.timeout_free = timeout_free,
 };
 
-AvahiPoll *pw_avahi_poll_new(struct pw_context *context)
+AvahiPoll *pw_avahi_poll_new(struct pw_loop *loop)
 {
 	struct impl *impl = calloc(1, sizeof(*impl));
 	if (impl == NULL)
 		return NULL;
-	impl->loop = pw_context_get_main_loop(context);
+	impl->loop = loop;
 	impl->api = avahi_poll_api;
 	impl->api.userdata = impl;
 	return &impl->api;

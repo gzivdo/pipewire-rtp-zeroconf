@@ -87,6 +87,20 @@ struct peer_device {
 	void *cb_user_data;
 
 	struct pw_impl_device *impl_device;
+	struct spa_hook impl_listener;
+};
+
+/* pw_context_destroy can destroy registered devices before their module. */
+static void impl_destroyed(void *data)
+{
+	struct peer_device *dev = data;
+	spa_hook_remove(&dev->impl_listener);
+	dev->impl_device = NULL;
+}
+
+static const struct pw_impl_device_events impl_events = {
+	PW_VERSION_IMPL_DEVICE_EVENTS,
+	.destroy = impl_destroyed,
 };
 
 /* -- helpers ---------------------------------------------------------- */
@@ -322,7 +336,7 @@ static int impl_set_param(void *object, uint32_t id, uint32_t flags,
 	sync_device_profile_prop(this);
 	emit_info(this);
 	if (this->cb)
-		this->cb(this->cb_user_data, new_dirs);
+		this->cb(this->cb_user_data, new_dirs, true);
 	return 0;
 }
 
@@ -397,6 +411,7 @@ struct peer_device *peer_device_new(struct pw_context *context,
 		pw_properties_free(props);
 		goto err;
 	}
+	pw_impl_device_add_listener(dev->impl_device, &dev->impl_listener, &impl_events, dev);
 	pw_impl_device_set_implementation(dev->impl_device, &dev->device);
 	if (pw_impl_device_register(dev->impl_device, NULL) < 0) {
 		pw_impl_device_destroy(dev->impl_device);
@@ -469,7 +484,7 @@ int peer_device_set_active_dirs(struct peer_device *dev, uint32_t active_dirs)
 	sync_device_profile_prop(dev);
 	emit_info(dev);
 	if (dev->cb)
-		dev->cb(dev->cb_user_data, active_dirs);
+		dev->cb(dev->cb_user_data, active_dirs, false);
 	return 0;
 }
 
@@ -495,6 +510,6 @@ int peer_device_set_available_dirs(struct peer_device *dev,
 	sync_device_profile_prop(dev);
 	emit_info(dev);
 	if (dirs_changed && dev->cb)
-		dev->cb(dev->cb_user_data, clamped);
+		dev->cb(dev->cb_user_data, clamped, false);
 	return 0;
 }

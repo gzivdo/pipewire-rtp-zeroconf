@@ -64,6 +64,7 @@ sudo apt install meson ninja-build pkgconf \
     libpipewire-0.3-dev libspa-0.2-dev libavahi-client-dev
 meson setup build --prefix=/usr
 ninja -C build
+meson test -C build --print-errorlogs
 sudo ninja -C build install
 systemctl --user restart pipewire
 ```
@@ -71,10 +72,39 @@ systemctl --user restart pipewire
 The `.so` files install to `/usr/lib/<triplet>/pipewire-0.3/` and the
 drop-in confs to `/usr/share/pipewire/pipewire.conf.d/`.
 
+Build separate packages on Ubuntu 24.04 and 26.04 using
+`dpkg-buildpackage -us -uc -b` in a clean checkout with the dependencies
+from `debian/control`. Install the packages built for each machine's own
+Ubuntu release. The two releases can communicate over the same LAN.
+
+## Recovery after a restart
+
+The modules use PipeWire's [RTP source](https://docs.pipewire.org/page_module_rtp_source.html)
+and [RTP sink](https://docs.pipewire.org/page_module_rtp_sink.html) for audio.
+The [stock Zeroconf browser](https://docs.pipewire.org/page_module_zeroconf_discover.html)
+loads Pulse tunnels. [RTP SAP](https://docs.pipewire.org/page_module_rtp_sap.html)
+discovers announced senders. This project's mDNS records also describe
+destinations for playback, card profiles and on-demand microphone requests.
+
+On a fast reboot, Avahi may deliver updated service data without removing
+the service first. The modules keep resolvers open and group changes within
+100 ms. Discover refreshes the affected RTP module when the address, port
+or session changes. Removing one network path leaves the other paths
+available. A failed RTP load or an unexpected child exit triggers a retry
+after two seconds while the direction is still wanted. An Avahi restart
+recreates the browser and registrations. A longer outage can still remove
+the node until the peer returns. Restoring an existing application link
+depends on the session manager and the application.
+
+The `mdns-recovery` Meson test drives Avahi callbacks on a real PipeWire
+loop without a running Avahi daemon. To check a live connection, compare
+`avahi-browse -rt _pipewire-rtp._udp` with `pw-dump` on the discover host
+before and after restarting the publisher. Look for one `network.*` sink
+per remote card and the new port in the RTP sink's `destination.port`.
+
 ## Firewall
 
-Two things to allow on **both** hosts (publish *and* discover sides need
-mDNS to work):
+Allow the following traffic on the trusted LAN interface for each role.
 
 - **UDP 5353** — mDNS / Avahi. The protocol is symmetric multicast:
   every host both listens for and sends queries / responses on this port.
@@ -85,6 +115,10 @@ mDNS to work):
   = 32` (default). Allow them **inbound on the publish host(s) only**; the
   discover host opens an ephemeral outbound socket for sending and does
   not need an inbound hole here.
+- **Unicast microphones** use inbound UDP on the discover host starting
+  at 46032, one port per card. For example, two simultaneous remote
+  microphones can use 46032 and 46033. Check the actual request ports
+  with `avahi-browse -rt _pipewire-rtp-req._udp`.
 
 iptables example on a publish host:
 
@@ -93,7 +127,7 @@ iptables -A INPUT -p udp -i <lan-iface> --dport 5353 -j ACCEPT
 iptables -A INPUT -p udp -i <lan-iface> --dport 46000:46031 -j ACCEPT
 ```
 
-On a discover-only host (apps, no speakers) you only need 5353:
+On a discover host used only for playback, allow inbound mDNS.
 
 ```bash
 iptables -A INPUT -p udp -i <lan-iface> --dport 5353 -j ACCEPT

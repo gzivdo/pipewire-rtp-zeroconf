@@ -36,7 +36,7 @@
 
 #include <pipewire/extensions/metadata.h>
 
-#include "avahi-poll.h"
+#include "mdns.h"
 #include "common.h"
 
 /* Metadata key prefix for runtime per-card toggles.
@@ -102,6 +102,7 @@ struct service {
 
 	struct pw_impl_module *rtp_mod;
 	struct spa_hook rtp_mod_listener;
+	struct spa_source *retry;
 };
 
 struct meta_entry {
@@ -125,10 +126,8 @@ struct local_device {
 struct incoming_request {
 	struct spa_list link;
 	struct impl *impl;
-	char *avahi_name;
-	char *target_card;
-	char *requester_addr;
-	uint16_t requester_port;
+	const struct mdns_record *record;
+	struct spa_source *retry;
 	struct pw_impl_module *rtp_sink_mod;
 	struct spa_hook rtp_sink_listener;
 };
@@ -153,9 +152,7 @@ struct impl {
 	uint32_t metadata_id;
 	struct spa_list meta_entries;
 
-	AvahiPoll *avahi_poll;
-	AvahiClient *avahi_client;
-	AvahiServiceBrowser *req_browser;
+	struct mdns mdns;
 	AvahiProtocol publish_protocol;  /* INET / INET6 / UNSPEC for the req browser */
 	struct spa_list incoming_requests;
 	struct spa_list local_devices;
@@ -192,7 +189,13 @@ struct impl {
 	struct spa_list services;
 };
 
-static int start_avahi_client(struct impl *impl);
+static void request_apply_state(struct incoming_request *r);
+static void request_retry(void *data, uint64_t expirations SPA_UNUSED)
+{
+	struct incoming_request *r = data;
+	retry_cancel(r->impl->mdns.loop, &r->retry);
+	request_apply_state(r);
+}
 static void service_free(struct service *s);
 static int publish_service(struct service *s);
 static void unpublish_service(struct service *s);
@@ -207,18 +210,9 @@ static struct service *find_service_by_card_name(struct impl *impl, const char *
 	return NULL;
 }
 
-static struct incoming_request *find_request_by_name(struct impl *impl,
-						     const char *name)
-{
-	struct incoming_request *r;
-	spa_list_for_each(r, &impl->incoming_requests, link)
-		if (spa_streq(r->avahi_name, name))
-			return r;
-	return NULL;
-}
-
 static void incoming_request_unload(struct incoming_request *r)
 {
+	retry_cancel(r->impl->mdns.loop, &r->retry);
 	if (r->rtp_sink_mod) {
 		spa_hook_remove(&r->rtp_sink_listener);
 		pw_impl_module_destroy(r->rtp_sink_mod);
@@ -230,9 +224,6 @@ static void incoming_request_free(struct incoming_request *r)
 {
 	spa_list_remove(&r->link);
 	incoming_request_unload(r);
-	free(r->avahi_name);
-	free(r->target_card);
-	free(r->requester_addr);
 	free(r);
 }
 
@@ -241,6 +232,7 @@ static void req_rtp_mod_destroyed(void *data)
 	struct incoming_request *r = data;
 	spa_hook_remove(&r->rtp_sink_listener);
 	r->rtp_sink_mod = NULL;
+	retry_arm(r->impl->mdns.loop, &r->retry, request_retry, r);
 }
 
 static const struct pw_impl_module_events req_rtp_mod_events = {
@@ -672,11 +664,20 @@ static const struct pw_registry_events registry_events = {
 
 /* -- child module (module-rtp-source) loading -------------------------- */
 
+static void service_retry(void *data, uint64_t expirations SPA_UNUSED)
+{
+	struct service *s = data;
+	retry_cancel(s->impl->mdns.loop, &s->retry);
+	service_apply_state(s);
+}
+
 static void rtp_mod_destroyed(void *data)
 {
 	struct service *s = data;
 	spa_hook_remove(&s->rtp_mod_listener);
 	s->rtp_mod = NULL;
+	pw_log_warn("RTP child for '%s' disappeared, retrying", s->node_name);
+	retry_arm(s->impl->mdns.loop, &s->retry, service_retry, s);
 }
 
 static const struct pw_impl_module_events rtp_mod_events = {
@@ -688,8 +689,7 @@ static const struct pw_impl_module_events rtp_mod_events = {
  *   load module-rtp-source — listens on UDP, writes into local Audio/Sink.
  * source-direction (peer wants to LISTEN to our local mic):
  *   load module-rtp-sink — reads from local Audio/Source, sends UDP.
- *   Only the multicast transport is functional in this version; for
- *   unicast source-direction see Stage 24b (mDNS request-record). */
+ *   Unicast loads a separate sender per mDNS request. */
 static int load_local_endpoint(struct service *s)
 {
 	struct impl *impl = s->impl;
@@ -780,6 +780,7 @@ static int load_local_endpoint(struct service *s)
 		fprintf(f, "media.class = \"Stream/Input/Audio\" ");
 		fprintf(f, "node.target = \"%s\" ", s->node_name);
 		fprintf(f, "node.description = \"net-tx %s\" ", s->node_name);
+		fprintf(f, "rtp.sender-ssrc = %u ", fnv1a_32(impl->host_name, s->node_name));
 		fprintf(f, "rtp.ptime = %s ", pbuf);
 		if (impl->sap_enabled) {
 			const char *mime = spa_streq(impl->codec, "opus")
@@ -808,7 +809,7 @@ static int load_local_endpoint(struct service *s)
 	if (s->rtp_mod == NULL) {
 		pw_log_error("failed to load %s for %s: %m",
 			     child_mod, s->node_name);
-		return -errno;
+		return -EIO;
 	}
 
 	pw_impl_module_add_listener(s->rtp_mod, &s->rtp_mod_listener,
@@ -832,14 +833,15 @@ static void entry_group_cb(AvahiEntryGroup *g, AvahiEntryGroupState state,
 		pw_log_warn("name collision, retrying as '%s'", alt);
 		snprintf(s->service_name, sizeof(s->service_name), "%s", alt);
 		avahi_free(alt);
-		if (++s->name_collision_count < 5)
-			publish_service(s);
+		s->name_collision_count++;
+		retry_arm(s->impl->mdns.loop, &s->retry, service_retry, s);
 		break;
 	}
 	case AVAHI_ENTRY_GROUP_FAILURE:
 		pw_log_error("Avahi entry group failure: %s",
 			     avahi_strerror(avahi_client_errno(
 					     avahi_entry_group_get_client(g))));
+		retry_arm(s->impl->mdns.loop, &s->retry, service_retry, s);
 		break;
 	default:
 		break;
@@ -919,19 +921,26 @@ static int publish_service(struct service *s)
 	if (!is_enabled(impl, s->node_name))
 		return 0;
 
-	if (impl->avahi_client == NULL ||
-	    avahi_client_get_state(impl->avahi_client) != AVAHI_CLIENT_S_RUNNING)
+	if (impl->mdns.client == NULL ||
+	    avahi_client_get_state(impl->mdns.client) != AVAHI_CLIENT_S_RUNNING)
 		return 0;
 
-	if (s->rtp_mod == NULL && load_local_endpoint(s) < 0)
+	/* A surviving RTP stream says nothing about Avahi registration,
+	 * and an existing registration says nothing about the UDP socket. */
+	if (!s->rtp_mod && load_local_endpoint(s) < 0)
 		return -1;
+	if (s->entry_group) {
+		AvahiEntryGroupState state = avahi_entry_group_get_state(s->entry_group);
+		if (state == AVAHI_ENTRY_GROUP_ESTABLISHED || state == AVAHI_ENTRY_GROUP_REGISTERING)
+			return 0;
+	}
 
 	if (s->entry_group == NULL) {
-		s->entry_group = avahi_entry_group_new(impl->avahi_client,
+		s->entry_group = avahi_entry_group_new(impl->mdns.client,
 						       entry_group_cb, s);
 		if (s->entry_group == NULL) {
 			pw_log_error("avahi_entry_group_new: %s",
-				     avahi_strerror(avahi_client_errno(impl->avahi_client)));
+				     avahi_strerror(avahi_client_errno(impl->mdns.client)));
 			return -1;
 		}
 	} else {
@@ -1005,6 +1014,7 @@ static void unpublish_all(struct impl *impl)
 
 static void unpublish_service(struct service *s)
 {
+	retry_cancel(s->impl->mdns.loop, &s->retry);
 	if (s->entry_group) {
 		avahi_entry_group_free(s->entry_group);
 		s->entry_group = NULL;
@@ -1020,15 +1030,21 @@ static void unpublish_service(struct service *s)
 static void service_apply_state(struct service *s)
 {
 	bool want = is_enabled(s->impl, s->node_name);
-	bool have = s->entry_group != NULL || s->rtp_mod != NULL;
-	if (want == have)
-		return;
-	if (want) {
-		pw_log_info("enabling '%s' via metadata", s->node_name);
-		publish_service(s);
-	} else {
-		pw_log_info("disabling '%s' via metadata", s->node_name);
+	if (!want) {
 		unpublish_service(s);
+	} else if (publish_service(s) < 0) {
+		if (s->entry_group) {
+			avahi_entry_group_free(s->entry_group);
+			s->entry_group = NULL;
+		}
+		retry_arm(s->impl->mdns.loop, &s->retry, service_retry, s);
+	}
+
+	if (!s->is_sink) {
+		struct incoming_request *r;
+		spa_list_for_each(r, &s->impl->incoming_requests, link)
+			if (spa_streq(pw_properties_get(r->record->txt, PWNZ_TXT_TARGET_CARD), s->card_name))
+				request_apply_state(r);
 	}
 }
 
@@ -1036,6 +1052,12 @@ static void service_free(struct service *s)
 {
 	struct impl *impl = s->impl;
 	spa_list_remove(&s->link);
+	if (!s->is_sink) {
+		struct incoming_request *r;
+		spa_list_for_each(r, &impl->incoming_requests, link)
+			if (spa_streq(pw_properties_get(r->record->txt, PWNZ_TXT_TARGET_CARD), s->card_name))
+				incoming_request_unload(r);
+	}
 	unpublish_service(s);
 	release_port(impl, s->port);
 	free(s->node_name);
@@ -1060,8 +1082,8 @@ static int load_rtp_sink_for_request(struct incoming_request *r,
 		return -errno;
 
 	fprintf(f, "{ ");
-	fprintf(f, "destination.ip = \"%s\" ", r->requester_addr);
-	fprintf(f, "destination.port = %u ", r->requester_port);
+	fprintf(f, "destination.ip = \"%s\" ", r->record->address);
+	fprintf(f, "destination.port = %u ", r->record->port);
 	fprintf(f, "sess.media = \"%s\" ",
 		spa_streq(impl->codec, "opus") ? "opus" : "audio");
 	fprintf(f, "audio.format = \"%s\" ", impl->format);
@@ -1073,6 +1095,7 @@ static int load_rtp_sink_for_request(struct incoming_request *r,
 	fprintf(f, "media.class = \"Stream/Input/Audio\" ");
 	fprintf(f, "node.target = \"%s\" ", s->node_name);
 	fprintf(f, "node.description = \"net-tx (req) %s\" ", s->node_name);
+	fprintf(f, "rtp.sender-ssrc = %u ", fnv1a_32(impl->host_name, s->node_name));
 	fprintf(f, "rtp.ptime = %s ", pbuf);
 	fprintf(f, "} }");
 	fclose(f);
@@ -1084,191 +1107,73 @@ static int load_rtp_sink_for_request(struct incoming_request *r,
 	free(args);
 	if (r->rtp_sink_mod == NULL) {
 		pw_log_error("failed to load rtp-sink for request '%s': %m",
-			     r->avahi_name);
-		return -errno;
+			     r->record->name);
+		return -EIO;
 	}
 	pw_impl_module_add_listener(r->rtp_sink_mod, &r->rtp_sink_listener,
 				    &req_rtp_mod_events, r);
 	return 0;
 }
 
-static void req_resolver_cb(AvahiServiceResolver *res,
-			    AvahiIfIndex iface SPA_UNUSED,
-			    AvahiProtocol proto SPA_UNUSED,
-			    AvahiResolverEvent event,
-			    const char *name,
-			    const char *type SPA_UNUSED,
-			    const char *domain SPA_UNUSED,
-			    const char *host_name SPA_UNUSED,
-			    const AvahiAddress *a,
-			    uint16_t port,
-			    AvahiStringList *txt,
-			    AvahiLookupResultFlags flags SPA_UNUSED,
-			    void *userdata)
+static void request_apply_state(struct incoming_request *r)
 {
-	struct impl *impl = userdata;
-	struct incoming_request *r = NULL;
-	char addr_buf[AVAHI_ADDRESS_STR_MAX];
-	char *target_host = NULL, *target_card = NULL;
-
-	if (event != AVAHI_RESOLVER_FOUND) {
-		pw_log_warn("req resolve '%s' failed: %s", name,
-			    avahi_strerror(avahi_client_errno(impl->avahi_client)));
-		goto done;
+	const char *card = pw_properties_get(r->record->txt, PWNZ_TXT_TARGET_CARD);
+	struct service *s = find_service_by_card_name(r->impl, card);
+	if (!s || !is_enabled(r->impl, s->node_name)) {
+		incoming_request_unload(r);
+		return;
 	}
+	if (!r->rtp_sink_mod && !r->retry && load_rtp_sink_for_request(r, s) < 0)
+		retry_arm(r->impl->mdns.loop, &r->retry, request_retry, r);
+}
 
-	for (AvahiStringList *l = txt; l; l = l->next) {
-		char *key = NULL, *value = NULL;
-		if (avahi_string_list_get_pair(l, &key, &value, NULL) != 0) {
-			avahi_free(key); avahi_free(value); break;
+static bool same_request(const struct mdns_record *a, const struct mdns_record *b)
+{
+	return spa_streq(a->name, b->name);
+}
+
+static void request_changed(void *data, const struct mdns_record *old,
+			    const struct mdns_record *current)
+{
+	struct impl *impl = data;
+	struct incoming_request *r;
+	if (old) {
+		spa_list_for_each(r, &impl->incoming_requests, link) {
+			if (r->record == old) {
+				incoming_request_free(r);
+				break;
+			}
 		}
-		if (spa_streq(key, PWNZ_TXT_TARGET_HOST))      { avahi_free(target_host); target_host = value; value = NULL; }
-		else if (spa_streq(key, PWNZ_TXT_TARGET_CARD)) { avahi_free(target_card); target_card = value; value = NULL; }
-		avahi_free(key); avahi_free(value);
 	}
+	if (!current || impl->multicast || !impl->publish_source ||
+	    !spa_streq(pw_properties_get(current->txt, PWNZ_TXT_TARGET_HOST), impl->host_name) ||
+	    !pw_properties_get(current->txt, PWNZ_TXT_TARGET_CARD))
+		return;
 
-	if (target_host == NULL || target_card == NULL) {
-		pw_log_warn("request '%s' missing target-host/target-card TXT",
-			    name);
-		goto done;
-	}
-
-	if (!spa_streq(target_host, impl->host_name)) {
-		pw_log_debug("request '%s' targets '%s' (not us)", name, target_host);
-		goto done;
-	}
-
-	struct service *s = find_service_by_card_name(impl, target_card);
-	if (s == NULL) {
-		pw_log_info("request '%s' targets card '%s' we don't publish — skipping",
-			    name, target_card);
-		goto done;
-	}
-
-	r = find_request_by_name(impl, name);
-	if (r == NULL) {
-		r = calloc(1, sizeof(*r));
-		if (r == NULL)
-			goto done;
-		r->impl = impl;
-		r->avahi_name = strdup(name);
-		spa_list_append(&impl->incoming_requests, &r->link);
-	}
-	free(r->target_card);
-	r->target_card = strdup(target_card);
-	avahi_address_snprint(addr_buf, sizeof(addr_buf), a);
-	free(r->requester_addr);
-	r->requester_addr = strdup(addr_buf);
-	r->requester_port = port;
-
-	if (r->rtp_sink_mod == NULL) {
-		pw_log_info("serving request '%s' → mic '%s' to %s:%u",
-			    name, s->card_name, r->requester_addr, r->requester_port);
-		load_rtp_sink_for_request(r, s);
-	}
-
-done:
-	avahi_free(target_host);
-	avahi_free(target_card);
-	avahi_service_resolver_free(res);
+	/* A request can resolve before the local mic appears in the registry. */
+	r = calloc(1, sizeof(*r));
+	if (!r)
+		return;
+	r->impl = impl;
+	r->record = current;
+	spa_list_append(&impl->incoming_requests, &r->link);
+	request_apply_state(r);
 }
 
-static void req_browser_cb(AvahiServiceBrowser *b SPA_UNUSED,
-			   AvahiIfIndex iface, AvahiProtocol proto,
-			   AvahiBrowserEvent event,
-			   const char *name, const char *type, const char *domain,
-			   AvahiLookupResultFlags flags SPA_UNUSED,
-			   void *userdata)
+static void avahi_running(void *data, bool running)
 {
-	struct impl *impl = userdata;
-	switch (event) {
-	case AVAHI_BROWSER_NEW:
-		pw_log_debug("REQ BROWSER_NEW '%s'", name);
-		if (find_request_by_name(impl, name) != NULL)
-			return;
-		if (!avahi_service_resolver_new(impl->avahi_client,
-						iface, proto, name, type, domain,
-						impl->publish_protocol, 0,
-						req_resolver_cb, impl)) {
-			pw_log_error("avahi_service_resolver_new (req): %s",
-				     avahi_strerror(avahi_client_errno(impl->avahi_client)));
-		}
-		break;
-	case AVAHI_BROWSER_REMOVE: {
-		pw_log_debug("REQ BROWSER_REMOVE '%s'", name);
-		struct incoming_request *r = find_request_by_name(impl, name);
-		if (r)
-			incoming_request_free(r);
-		break;
-	}
-	default:
-		break;
-	}
-}
-
-static int start_req_browser(struct impl *impl)
-{
-	if (impl->req_browser != NULL)
-		return 0;
-	impl->req_browser = avahi_service_browser_new(
-		impl->avahi_client, AVAHI_IF_UNSPEC, impl->publish_protocol,
-		PWNZ_REQUEST_SERVICE_TYPE, NULL, 0, req_browser_cb, impl);
-	if (impl->req_browser == NULL) {
-		pw_log_error("avahi_service_browser_new (req): %s",
-			     avahi_strerror(avahi_client_errno(impl->avahi_client)));
-		return -EIO;
-	}
-	return 0;
-}
-
-/* -- Avahi client state ------------------------------------------------ */
-
-static void avahi_client_cb(AvahiClient *c, AvahiClientState state, void *userdata)
-{
-	struct impl *impl = userdata;
-	int err;
-
-	impl->avahi_client = c;
-
-	switch (state) {
-	case AVAHI_CLIENT_S_RUNNING:
-		pw_log_info("Avahi daemon up");
+	struct impl *impl = data;
+	if (running)
 		republish_all(impl);
-		start_req_browser(impl);
-		break;
-	case AVAHI_CLIENT_S_COLLISION:
-		pw_log_warn("Avahi host name collision");
+	else
 		unpublish_all(impl);
-		break;
-	case AVAHI_CLIENT_FAILURE:
-		err = avahi_client_errno(c);
-		pw_log_error("Avahi client failure: %s", avahi_strerror(err));
-		unpublish_all(impl);
-		avahi_client_free(impl->avahi_client);
-		impl->avahi_client = NULL;
-		if (err == AVAHI_ERR_DISCONNECTED)
-			start_avahi_client(impl);
-		break;
-	case AVAHI_CLIENT_CONNECTING:
-		pw_log_info("connecting to Avahi daemon");
-		break;
-	case AVAHI_CLIENT_S_REGISTERING:
-		break;
-	}
 }
 
-static int start_avahi_client(struct impl *impl)
-{
-	int err;
-	impl->avahi_client = avahi_client_new(impl->avahi_poll,
-					      AVAHI_CLIENT_NO_FAIL,
-					      avahi_client_cb, impl, &err);
-	if (impl->avahi_client == NULL) {
-		pw_log_error("avahi_client_new: %s", avahi_strerror(err));
-		return -EIO;
-	}
-	return 0;
-}
+static const struct mdns_events mdns_events = {
+	.same = same_request,
+	.changed = request_changed,
+	.running = avahi_running,
+};
 
 /* -- pw core listener -------------------------------------------------- */
 
@@ -1306,22 +1211,15 @@ static void impl_free(struct impl *impl)
 {
 	struct service *s;
 	struct meta_entry *e;
-	struct incoming_request *r;
 	struct local_device *d;
 
-	spa_list_consume(r, &impl->incoming_requests, link)
-		incoming_request_free(r);
+	mdns_stop(&impl->mdns);
 	spa_list_consume(s, &impl->services, link)
 		service_free(s);
 	spa_list_consume(d, &impl->local_devices, link)
 		local_device_free(d);
 	spa_list_consume(e, &impl->meta_entries, link)
 		meta_entry_free(e);
-
-	if (impl->req_browser) {
-		avahi_service_browser_free(impl->req_browser);
-		impl->req_browser = NULL;
-	}
 
 	if (impl->metadata) {
 		spa_hook_remove(&impl->metadata_listener);
@@ -1333,11 +1231,6 @@ static void impl_free(struct impl *impl)
 		spa_hook_remove(&impl->registry_listener);
 		pw_proxy_destroy((struct pw_proxy *) impl->registry);
 	}
-
-	if (impl->avahi_client)
-		avahi_client_free(impl->avahi_client);
-	if (impl->avahi_poll)
-		pw_avahi_poll_free(impl->avahi_poll);
 
 	if (impl->core) {
 		spa_hook_remove(&impl->core_listener);
@@ -1391,7 +1284,8 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	props = pw_properties_new_string(args);
 	if (props == NULL) {
 		res = -errno;
-		goto error;
+		free(impl);
+		return res;
 	}
 
 	impl->module = module;
@@ -1493,13 +1387,9 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	pw_registry_add_listener(impl->registry, &impl->registry_listener,
 				 &registry_events, impl);
 
-	impl->avahi_poll = pw_avahi_poll_new(context);
-	if (impl->avahi_poll == NULL) {
-		res = -ENOMEM;
-		goto error;
-	}
-
-	if ((res = start_avahi_client(impl)) < 0)
+	res = mdns_start(&impl->mdns, pw_context_get_main_loop(context), PWNZ_REQUEST_SERVICE_TYPE,
+			 impl->publish_protocol, true, &mdns_events, impl);
+	if (res < 0)
 		goto error;
 
 	if (impl->sap_enabled && load_sap_module(impl) < 0) {
@@ -1510,6 +1400,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	return 0;
 
 error:
+	spa_hook_remove(&impl->module_listener);
 	impl_free(impl);
 	return res;
 }

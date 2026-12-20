@@ -31,7 +31,7 @@ enum peer_dir {
 	PEER_DIR_INPUT  = (1u << 1),  /* card receives audio from the LAN; we create local source */
 };
 
-typedef int (*peer_device_profile_cb)(void *user_data, uint32_t active_dirs);
+typedef int (*peer_device_profile_cb)(void *user_data, uint32_t active_dirs, bool user_change);
 
 struct peer_device_info {
 	const char *node_name;
